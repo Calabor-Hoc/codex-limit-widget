@@ -3,6 +3,50 @@ import XCTest
 @testable import Codex_Limit_Widget
 
 final class CodexLimitWidgetTests: XCTestCase {
+    func testUncertainRetryRequiresFreshSlidingEvidenceAndIsBounded() throws {
+        let now = Date(timeIntervalSince1970: 180000)
+        let old = now.addingTimeInterval(-120)
+        let key = "5H:\(Int(old.timeIntervalSince1970 / 60))"
+        var state = ResetRollingState(boundaries: ["5H": old], attempted: [key], lastAttempt: now)
+        state.retryPending = [key: .init(failedAt: now)]
+        var sample = snapshot(updatedAt: now.addingTimeInterval(30))
+        sample.fiveHour = LimitWindowSnapshot(label: "5H", usedPercent: 0, windowDurationMins: 300, resetsAt: sample.updatedAt.addingTimeInterval(18000))
+        sample.weekly = LimitWindowSnapshot(label: "Week", usedPercent: 20, windowDurationMins: 10080, resetsAt: now.addingTimeInterval(604800))
+        XCTAssertTrue(state.eligibleRetries(sample, now: sample.updatedAt, target: nil).isEmpty)
+        state = try JSONDecoder().decode(ResetRollingState.self, from: JSONEncoder().encode(state))
+        sample.updatedAt = now.addingTimeInterval(90)
+        sample.fiveHour?.resetsAt = sample.updatedAt.addingTimeInterval(18000)
+        XCTAssertEqual(state.eligibleRetries(sample, now: sample.updatedAt, target: nil), [key])
+        sample.fiveHour?.usedPercent = 1
+        XCTAssertTrue(state.eligibleRetries(sample, now: sample.updatedAt, target: nil).isEmpty)
+        sample.fiveHour?.usedPercent = 0
+        state.retryConsumed = [key]
+        XCTAssertTrue(state.eligibleRetries(sample, now: sample.updatedAt, target: nil).isEmpty)
+    }
+
+    func testRetryDoesNotTreatStableOrStaleReadingsAsUnstarted() {
+        let now = Date(timeIntervalSince1970: 180000)
+        let old = now.addingTimeInterval(-120)
+        let key = "5H:\(Int(old.timeIntervalSince1970 / 60))"
+        var state = ResetRollingState(boundaries: ["5H": old], attempted: [key], lastAttempt: now)
+        state.retryPending = [key: .init(failedAt: now)]
+        var sample = snapshot(updatedAt: now.addingTimeInterval(30))
+        sample.fiveHour = LimitWindowSnapshot(label: "5H", usedPercent: 0, windowDurationMins: 300, resetsAt: now.addingTimeInterval(18000))
+        sample.weekly = LimitWindowSnapshot(label: "Week", usedPercent: 10, windowDurationMins: 10080, resetsAt: now.addingTimeInterval(604800))
+        XCTAssertTrue(state.eligibleRetries(sample, now: sample.updatedAt, target: nil).isEmpty)
+        sample.updatedAt = now.addingTimeInterval(90)
+        XCTAssertTrue(state.eligibleRetries(sample, now: sample.updatedAt, target: nil).isEmpty)
+        XCTAssertTrue(state.eligibleRetries(sample, now: sample.updatedAt.addingTimeInterval(100), target: nil).isEmpty)
+    }
+
+    func testRolloverDiagnosticsClassifyWithoutExposingOutput() {
+        XCTAssertEqual(RolloverDiagnostics.errorKind(CodexRateLimitError.timeout), "timeout")
+        XCTAssertEqual(RolloverDiagnostics.errorKind(CodexRateLimitError.authenticationRequired), "authentication_required")
+        let failure = CodexCLICommandResult(terminationStatus: 1, standardOutput: "private output", standardError: "connection refused: private details")
+        XCTAssertEqual(RolloverDiagnostics.exitKind(failure), "network_indicated")
+        let unknown = CodexCLICommandResult(terminationStatus: 1, standardOutput: "private output", standardError: "private error")
+        XCTAssertEqual(RolloverDiagnostics.exitKind(unknown), "nonzero_exit_unclassified")
+    }
     func testZeroUsageStableResetAdvancesAndNextExpiryRollsAfterRestart() throws {
         let start = Date(timeIntervalSince1970: 180000)
         let old = start.addingTimeInterval(-61)

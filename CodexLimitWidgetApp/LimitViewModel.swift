@@ -34,11 +34,18 @@ struct ResetRollingState: Codable {
         var lastSample: Date
         var samples: Int
     }
+    struct RetryEvidence: Codable {
+        var failedAt: Date
+        var firstSample: Date?
+        var firstReset: Date?
+    }
     var boundaries: [String: Date] = [:]
     var attempted: Set<String> = []
     var lastAttempt: Date?
     // Optional for compatibility with existing reservation files.
     var resetEvidence: [String: ResetEvidence]?
+    var retryPending: [String: RetryEvidence]?
+    var retryConsumed: Set<String>?
 
     static var url: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -121,6 +128,62 @@ struct ResetRollingState: Codable {
             let key = "\(name):\(Int(reset.timeIntervalSince1970 / 60))"
             return attempted.contains(key) ? nil : key
         }
+    }
+
+    mutating func eligibleRetries(_ snapshot: LimitSnapshot, now: Date, target: Date?) -> [String] {
+        guard (0..<90).contains(now.timeIntervalSince(snapshot.updatedAt)),
+              let weekly = snapshot.weekly, weekly.usedPercent < 99,
+              let five = snapshot.fiveHour, five.usedPercent == 0,
+              let reset = five.resetsAt, reset > now,
+              target.map({ ResetTargetSchedule(target: $0).allowsRolling(at: now) }) ?? true else { return [] }
+        var eligible: [String] = []
+        for (key, var evidence) in retryPending ?? [:] {
+            guard !(retryConsumed ?? []).contains(key), attempted.contains(key),
+                  let boundary = boundaries[key.hasPrefix("5H:") ? "5H" : "WEEK"],
+                  key == "\(key.hasPrefix("5H:") ? "5H" : "WEEK"):\(Int(boundary.timeIntervalSince1970 / 60))",
+                  snapshot.updatedAt > evidence.failedAt else { continue }
+            if let first = evidence.firstSample, let firstReset = evidence.firstReset {
+                let elapsed = snapshot.updatedAt.timeIntervalSince(first)
+                let movement = reset.timeIntervalSince(firstReset)
+                if elapsed >= 60 && elapsed <= 600 && abs(movement - elapsed) <= 3 { eligible.append(key) }
+                else if elapsed > 600 || abs(movement - elapsed) > 3 {
+                    evidence.firstSample = snapshot.updatedAt
+                    evidence.firstReset = reset
+                }
+            } else {
+                evidence.firstSample = snapshot.updatedAt
+                evidence.firstReset = reset
+            }
+            retryPending?[key] = evidence
+        }
+        return eligible.sorted()
+    }
+}
+
+enum RolloverDiagnostics {
+    static func errorKind(_ error: Error) -> String {
+        if let error = error as? CodexRateLimitError {
+            switch error {
+            case .timeout: return "timeout"
+            case .codexNotFound: return "cli_not_found"
+            case .authenticationRequired: return "authentication_required"
+            case .missingCodexLimit: return "missing_limit"
+            case .invalidWindow: return "invalid_window"
+            }
+        }
+        let ns = error as NSError
+        if ns.domain == NSCocoaErrorDomain && ns.code == NSFileNoSuchFileError { return "file_not_found" }
+        return "other"
+    }
+
+    static func exitKind(_ result: CodexCLICommandResult) -> String {
+        guard !result.succeeded else { return "success" }
+        let text = result.standardError.lowercased()
+        if text.contains("429") || text.contains("rate limit") { return "rate_limited" }
+        if text.contains("401") || text.contains("403") || text.contains("unauthorized") { return "authentication_or_access" }
+        if text.contains("timed out") || text.contains("timeout") { return "timeout_reported_by_cli" }
+        if text.contains("network") || text.contains("connection") || text.contains("dns") { return "network_indicated" }
+        return "nonzero_exit_unclassified"
     }
 }
 
@@ -232,7 +295,15 @@ final class LimitViewModel: ObservableObject {
             && (snapshot.fiveHour?.resetsAt ?? .distantPast) > now
         let info = IOPSCopyPowerSourcesInfo().takeRetainedValue()
         let power = IOPSGetProvidingPowerSourceType(info)?.takeUnretainedValue() as String? ?? "unknown"
-        let keys = rollingState.dueOpportunities(snapshot, now: now, target: schedule?.target)
+        var retryState = rollingState
+        let retryKeys = retryState.eligibleRetries(snapshot, now: now, target: schedule?.target)
+        do { try retryState.save(); rollingState = retryState } catch {
+            recordPollingEvent("rollover_retry_state_save_failed", source: power, interval: 30)
+            return
+        }
+        let ordinaryKeys = rollingState.dueOpportunities(snapshot, now: now, target: schedule?.target)
+        let keys = retryKeys.isEmpty ? ordinaryKeys : retryKeys
+        let isRetry = !retryKeys.isEmpty
         let reason = !preferences.keepsResetWindowsRolling ? "disabled"
             : power != kIOPSACPowerValue ? "not_on_ac_power"
             : holding ? "holding_for_target"
@@ -240,7 +311,8 @@ final class LimitViewModel: ObservableObject {
             : keys.isEmpty ? "no_eligible_opportunity" : "eligible"
         let dates = rollingState.boundaries.mapValues { ISO8601DateFormatter().string(from: $0) }
         var decision: [String: Any] = ["reason": reason, "enabled": preferences.keepsResetWindowsRolling,
-                                      "opportunities": keys, "trackedResetTimes": dates,
+                                      "opportunities": keys, "trackedResetTimes": dates, "isRetry": isRetry,
+                                      "pendingRetryCount": rollingState.retryPending?.count ?? 0,
                                       "reservedCount": rollingState.attempted.count,
                                       "snapshotUpdatedAt": ISO8601DateFormatter().string(from: snapshot.updatedAt)]
         decision["pendingStableResetSamples"] = rollingState.resetEvidence?.mapValues { $0.samples } ?? [:]
@@ -267,8 +339,12 @@ final class LimitViewModel: ObservableObject {
         defer { isStartingResetWindow = false }
         let executionStartedAt = Date()
         var sendAttempted = false
+        var stage = "resolve_cli"
+        var stageStartedAt = executionStartedAt
         do {
             let cli = try CodexCLI.resolve()
+            stage = "model_probe"
+            stageStartedAt = Date()
             recordPollingEvent("rollover_model_probe_started", source: power, interval: 30, extra: ["opportunities": keys])
             guard let model = try await cli.resetWindowModel() else {
                 recordPollingEvent("rollover_no_supported_model", source: "AC Power", interval: 30,
@@ -289,7 +365,9 @@ final class LimitViewModel: ObservableObject {
             let sendTime = Date()
             guard let latest = self.snapshot else { return }
             guard observeRollingSnapshot(latest, now: sendTime) else { return }
-            let currentKeys = rollingState.dueOpportunities(latest, now: sendTime, target: schedule?.target)
+            var checked = rollingState
+            let currentKeys = isRetry ? checked.eligibleRetries(latest, now: sendTime, target: schedule?.target)
+                                      : checked.dueOpportunities(latest, now: sendTime, target: schedule?.target)
             guard keys.allSatisfy(currentKeys.contains) else {
                 recordPollingEvent("rollover_cancelled_before_send", source: "AC Power", interval: 30,
                                    extra: ["reason": "usage_changed_or_stale"])
@@ -297,24 +375,52 @@ final class LimitViewModel: ObservableObject {
             }
             var reserved = rollingState
             reserved.attempted.formUnion(keys)
+            if isRetry {
+                if reserved.retryConsumed == nil { reserved.retryConsumed = [] }
+                reserved.retryConsumed?.formUnion(keys)
+                for key in keys { reserved.retryPending?[key] = nil }
+            }
             reserved.lastAttempt = sendTime
             do { try reserved.save() } catch {
                 recordPollingEvent("rollover_reservation_failed", source: "AC Power", interval: 30)
                 return
             }
             rollingState = reserved
+            stage = "turn"
+            stageStartedAt = Date()
             recordPollingEvent("rollover_started", source: "AC Power", interval: 30,
-                               extra: ["opportunities": keys, "model": model])
+                               extra: ["opportunities": keys, "model": model, "turnTimeoutSeconds": 30, "isRetry": isRetry])
             sendAttempted = true
             let turn = try await cli.startResetWindow(model: model)
+            if !turn.succeeded && !isRetry {
+                var pending = rollingState
+                if pending.retryPending == nil { pending.retryPending = [:] }
+                for key in keys { pending.retryPending?[key] = .init(failedAt: Date()) }
+                do { try pending.save(); rollingState = pending } catch {
+                    recordPollingEvent("rollover_retry_state_save_failed", source: "AC Power", interval: 30)
+                }
+            }
             recordPollingEvent("rollover_finished", source: "AC Power", interval: 30,
                                extra: ["turnSucceeded": turn.succeeded, "exitStatus": turn.terminationStatus,
+                                       "exitKind": RolloverDiagnostics.exitKind(turn),
+                                       "turnDurationSeconds": Date().timeIntervalSince(stageStartedAt),
                                        "durationSeconds": Date().timeIntervalSince(executionStartedAt), "resetConfirmed": false,
-                                       "opportunities": keys])
+                                       "opportunities": keys, "isRetry": isRetry])
         } catch {
+            if sendAttempted && !isRetry {
+                var pending = rollingState
+                if pending.retryPending == nil { pending.retryPending = [:] }
+                for key in keys { pending.retryPending?[key] = .init(failedAt: Date()) }
+                do { try pending.save(); rollingState = pending } catch {
+                    recordPollingEvent("rollover_retry_state_save_failed", source: "AC Power", interval: 30)
+                }
+            }
             recordPollingEvent(sendAttempted ? "rollover_uncertain" : "rollover_probe_failed", source: "AC Power", interval: 30,
-                               extra: ["opportunities": keys, "retrySuppressed": sendAttempted,
+                               extra: ["opportunities": keys, "retrySuppressed": isRetry, "isRetry": isRetry,
                                        "errorCategory": String(describing: type(of: error)),
+                                       "failureKind": RolloverDiagnostics.errorKind(error), "stage": stage,
+                                       "stageDurationSeconds": Date().timeIntervalSince(stageStartedAt),
+                                       "timeoutSeconds": stage == "turn" ? 30 : 0,
                                        "durationSeconds": Date().timeIntervalSince(executionStartedAt)])
         }
         guard sendAttempted else { return }

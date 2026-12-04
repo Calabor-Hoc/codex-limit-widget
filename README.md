@@ -106,7 +106,7 @@ The scheduler:
 
 Requests consume subscription allowance. This feature cannot create extra quota, bypass an exhausted limit, reset an active window, or force an earlier weekly reset. The provider controls window behavior; a successful turn alone is not confirmation that either reset moved.
 
-A request that may have been sent is not automatically retried, including after a timeout, process failure, or app restart. Read-only probe failures and missing supported models do not consume an opportunity; later polls can check again. Uncertain sends remain reserved. A corrupted reservation file fails closed. Switching to battery or disabling the feature before sending cancels that attempt; a request already sent cannot be undone. No new automatic turn begins on battery.
+A failed or uncertain turn can be retried once after fresh usage readings at least one minute apart show 0% five-hour usage and a reset time moving with the clock. The old opportunity must still be tracked and eligible, with AC power, available weekly quota, and no scheduled hold. A stable reset or nonzero usage suppresses retry. The retry is reserved before sending and survives restarts; a second failure is not retried. A crash between the initial reservation and recording its failure can leave the opportunity reserved without a retry. Read-only probe failures and missing supported models do not consume an opportunity. A corrupted reservation file fails closed. Switching to battery or disabling the feature before sending cancels that attempt; a request already sent cannot be undone.
 
 The Mac must be awake, signed in, and running Maestro Limit. After waking, the scheduler evaluates the current state rather than replaying every missed window.
 
@@ -128,7 +128,7 @@ Each record includes timestamp, process ID, app version, log schema, event name,
 - `waiting`, `skipped_busy`, `refresh_started`, `refresh_finished`: measured interval since the previous attempt, request duration, success, last successful sync, and polling errors.
 - `rollover_decision`: enabled state, eligibility reason, observed and tracked resets, usage percentages, reservations, and previous attempt time.
 - `rollover_model_probe_started`, `rollover_no_supported_model`, `rollover_started`: capability checks and selected model.
-- `rollover_finished`, `rollover_uncertain`: exit status or error category, duration, and retry suppression.
+- `rollover_finished`, `rollover_uncertain`: exit status or classified failure, stage and elapsed time, turn timeout, and retry suppression. Nonzero CLI exits are categorized using a small set of indicators; raw CLI output and error text are not logged. A timeout after starting a turn does not establish whether the provider received it.
 - `rollover_verified`: which reset opportunities were confirmed after the readback.
 - `rollover_window_confirmed`: persisted boundary adoption, with `nonzero_usage`, `stable_reset_inferred`, or `initial_tracking` as its basis. Stable-reset evidence is an inference, not a provider guarantee or proof that Maestro caused the change. Later polls can establish it without extra LLM requests. Decisions include `pendingStableResetSamples` for unfinished evidence.
 - Reservation failures and cancellation because of power or settings changes.
